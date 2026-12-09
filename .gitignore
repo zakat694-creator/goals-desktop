@@ -1,0 +1,20 @@
+# Личные данные — никогда не попадают в репозиторий
+data.json
+data.json.bak
+data_backup_*.json
+*.bak
+
+# Сборка
+/build/
+/dist/
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+*.manifest
+
+# Системное
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
