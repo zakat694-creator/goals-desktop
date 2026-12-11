@@ -12,10 +12,22 @@
 
 Все функции безопасны: если система не поддерживает эффект, они просто
 вернут False, а приложение продолжит работать с обычным фоном.
+
+На macOS этот модуль ничего не делает: там нет DWM, и акриловые эффекты
+не нужны — своё «стекло» приложение рисует само. Модуль импортируется на
+всех платформах, поэтому проверка платформы внутри обязательна.
 """
 
-import ctypes
-from ctypes import wintypes
+import sys
+
+IS_WINDOWS = sys.platform.startswith("win")
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+else:
+    ctypes = None
+    wintypes = None
 
 # --- константы Win32 / DWM -------------------------------------------------
 WCA_ACCENT_POLICY = 19
@@ -31,21 +43,21 @@ CORNER_PREFERENCE_ROUND = 2
 BACKDROP_TRANSIENT = 3  # «акрил» в терминах Windows 11
 
 
-class _AccentPolicy(ctypes.Structure):
-    _fields_ = [
-        ("AccentState", wintypes.DWORD),
-        ("AccentFlags", wintypes.DWORD),
-        ("GradientColor", wintypes.DWORD),
-        ("AnimationId", wintypes.DWORD),
-    ]
+if IS_WINDOWS:
+    class _AccentPolicy(ctypes.Structure):
+        _fields_ = [
+            ("AccentState", wintypes.DWORD),
+            ("AccentFlags", wintypes.DWORD),
+            ("GradientColor", wintypes.DWORD),
+            ("AnimationId", wintypes.DWORD),
+        ]
 
-
-class _CompositionData(ctypes.Structure):
-    _fields_ = [
-        ("Attribute", wintypes.DWORD),
-        ("Data", ctypes.POINTER(_AccentPolicy)),
-        ("SizeOfData", ctypes.c_size_t),
-    ]
+    class _CompositionData(ctypes.Structure):
+        _fields_ = [
+            ("Attribute", wintypes.DWORD),
+            ("Data", ctypes.POINTER(_AccentPolicy)),
+            ("SizeOfData", ctypes.c_size_t),
+        ]
 
 
 def _hwnd(widget):
@@ -132,6 +144,8 @@ def enable_acrylic(widget, tint="#0a0a12", alpha=0.42, blur=0.22):
 
     True — эффект включился, False — система не поддержала (рисуем свой фон).
     """
+    if not IS_WINDOWS:
+        return False        # на macOS стекло рисует сам Backdrop
     if _blur_behind(widget, tint, blur):
         return True
     if _classic_acrylic(widget, tint, alpha):
@@ -141,6 +155,8 @@ def enable_acrylic(widget, tint="#0a0a12", alpha=0.42, blur=0.22):
 
 def set_rounded_corners(widget, preference=CORNER_PREFERENCE_ROUND):
     """Скруглить углы окна (Windows 11)."""
+    if not IS_WINDOWS:
+        return False
     try:
         value = ctypes.c_int(preference)
         return bool(ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -152,6 +168,8 @@ def set_rounded_corners(widget, preference=CORNER_PREFERENCE_ROUND):
 
 def set_dark_titlebar(widget):
     """Тёмный заголовок окна, чтобы не было белой полосы. Windows 10 1809+."""
+    if not IS_WINDOWS:
+        return False
     try:
         value = ctypes.c_int(1)
         return bool(ctypes.windll.dwmapi.DwmSetWindowAttribute(

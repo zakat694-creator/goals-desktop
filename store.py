@@ -19,13 +19,14 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 
-# В собранном .exe папка с данными — рядом с самим .exe, а не во временной
-# папке PyInstaller: иначе data.json пропадал бы при закрытии программы.
-if getattr(sys, "frozen", False):
-    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(APP_DIR, "data.json")
+import paths
+
+# Где лежит файл с данными. На Windows — рядом с программой (в собранном .exe
+# это папка самого .exe, а не временная папка PyInstaller: иначе data.json
+# пропадал бы при закрытии программы). На macOS программа живёт в бандле .app,
+# а туда писать нельзя — поэтому данные уходят в Application Support.
+paths.ensure_data_dir()
+DATA_FILE = paths.data_file()
 
 # Сутки в приложении начинаются не в полночь, а в 5 часов ночи: до пяти
 # «сегодня» — это ещё вчерашний день. Так удобнее тем, кто ложится спать

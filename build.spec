@@ -1,9 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Сборка портативного приложения «Цели и задачи» для Windows.
+"""Сборка приложения «Цели и задачи».
 
 Запуск вручную:  py -3 -m PyInstaller --noconfirm build.spec
-Либо через build_windows.bat (создаёт .venv и ставит зависимости сам).
+
+Сборка одинаково работает на Windows и на macOS: система определяется
+автоматически. На macOS собирается обычный бандль Goals.app (иконка .icns,
+шрифты Inter лежат внутри), на Windows — переносимая папка Goals.exe.
+
+В macOS-бандле данные пользователя лежат не внутри, а в
+~/Library/Application Support/Goals/data.json — в бандле писать нельзя.
 """
+
+import os
+import sys
+
+IS_MAC = sys.platform == "darwin"
 
 # Модули Qt, которые приложению не нужны. Выкидываем их, чтобы сборка
 # весила десятки мегабайт вместо двухсот.
@@ -46,11 +57,24 @@ excludes = [
     "PySide6.QtSql",
 ]
 
+# Ресурсы рядом с программой: иконка и шрифты.
+# На macOS шрифты кладутся в Resources бандла, на Windows — рядом с .exe.
+datas = [
+    ("fonts", "fonts"),
+]
+if IS_MAC:
+    datas.append(("app.icns", "."))
+    datas.append(("app.png", "."))
+else:
+    datas.append(("app.ico", "."))
+
+icon = "app.icns" if IS_MAC else "app.ico"
+
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[("app.ico", ".")],
+    datas=datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -72,7 +96,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,          # приложение без чёрного окна консоли
-    icon="app.ico",
+    icon=icon,
 )
 
 coll = COLLECT(
@@ -84,3 +108,20 @@ coll = COLLECT(
     upx_exclude=[],
     name="Goals",
 )
+
+if IS_MAC:
+    # Бандл .app: иконка в Dock, имя в меню «Программы».
+    app = BUNDLE(
+        coll,
+        name="Goals.app",
+        icon=icon,
+        bundle_identifier="com.zakat.goals",
+        version="1.0.1",
+        info_plist={
+            "CFBundleName": "Goals",
+            "CFBundleDisplayName": "Цели и задачи",
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "14.0",
+            "NSRequiresAquaSystemAppearance": False,
+        },
+    )

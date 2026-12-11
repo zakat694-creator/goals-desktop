@@ -38,7 +38,42 @@ from PySide6.QtWidgets import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 import glass
+import paths
 import store
+
+# --- шрифт интерфейса ----------------------------------------------------
+# Qt не умеет перечислять запасные шрифты в QSS: берётся ровно первый
+# указанный. Поэтому семейство выбираем сами:
+#   * Windows — «Segoe UI» (он есть в системе всегда);
+#   * macOS   — «Inter» из папки fonts/ рядом с программой (в системе его нет).
+UI_FONT = "Inter" if paths.IS_MAC else "Segoe UI"
+
+_FONT_FILES = [
+    "Inter-Regular.ttf",
+    "Inter-Bold.ttf",
+    "Inter-SemiBold.ttf",
+    "Inter-Medium.ttf",
+    "Inter-Black.ttf",
+]
+
+
+def register_fonts():
+    """
+    Подключаем шрифты из папки fonts/ рядом с программой.
+
+    На macOS своих шрифтов в системе нет, а без Inter приложение выглядит
+    не так, как задумано. Inter распространяется свободно (SIL OFL), поэтому
+    лежит рядом с программой и подключается оттуда.
+    """
+    folder = os.path.join(paths.resource_dir(), "fonts")
+    if not os.path.isdir(folder):
+        return UI_FONT
+    for name in _FONT_FILES:
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            continue
+        QFontDatabase.addApplicationFont(path)
+    return UI_FONT
 
 # --- палитра -------------------------------------------------------------
 # Ключевые цвета: чёрный (фон), красный (акцент), белый (текст).
@@ -146,7 +181,7 @@ GLASS_HILIGHT = rgba("#ffffff", 0.13)
 GLASS_SIDEBAR = rgba("#000000", 0.86)
 
 GLOBAL_QSS = f"""
-QWidget {{ font-family: "Segoe UI"; font-size: 10pt; color: {TEXT}; }}
+QWidget {{ font-family: "{UI_FONT}"; font-size: 10pt; color: {TEXT}; }}
 QMainWindow, QWidget#root {{ background: transparent; }}
 QPushButton {{
     background: {GLASS_CARD2}; border: 1px solid {GLASS_BORDER}; border-radius: 8px;
@@ -407,9 +442,29 @@ def keep_text_height(label):
     if label is None:
         return
     try:
-        label.setMinimumHeight(label.sizeHint().height())
+        height = label.sizeHint().height()
+        # Ограничение меняем, только когда оно другое: setMinimumHeight
+        # пересчитывает вёрстку, а вызывается при каждом обновлении.
+        if getattr(label, "_min_height", None) == height:
+            return
+        label._min_height = height
+        label.setMinimumHeight(height)
     except RuntimeError:
         pass
+
+
+def set_shown(widget, visible):
+    """
+    Показать или спрятать виджет — только если состояние меняется.
+
+    setVisible на уже видимом виджете всё равно трогает вёрстку, а вызовы
+    идут при каждом обновлении данных: лишние перерисовки рвали список.
+    """
+    if widget is None:
+        return
+    visible = bool(visible)
+    if widget.isHidden() == visible:
+        widget.setVisible(visible)
 
 
 def animate_to_height(widget, duration=ANIM_MS, easing=_EASE_INOUT_QUAD,
@@ -614,6 +669,164 @@ class SmoothButton(QPushButton):
             p.drawPath(path)
         if self._press > 0.01:
             p.fillPath(path, QColor(0, 0, 0, int(70 * self._press)))
+        p.end()
+
+
+class SmoothBar(QWidget):
+    """
+    Шкала прогресса цели: мягкие края, свечение и плавное заполнение.
+
+    Обычный QProgressBar рисует заливку прямоугольником: углы получаются
+    острыми и режут глаз, а сама полоса меняет длину рывком. Здесь всё
+    рисуется вручную:
+
+    * заливка — «пилюля» с ровно скруглёнными краями (радиус = половина
+      толщины), поэтому торцы не «режут»;
+    * вокруг заливки — мягкий ореол: несколько всё больших полупрозрачных
+      пилюль со всё меньшей плотностью;
+    * длина полосы едет плавно, по кривой, а не скачком.
+    """
+
+    TRACK_H = 6        # толщина самой полосы
+    PAD = 6            # место сверху и снизу под свечение
+    SIDE = 6           # место слева и справа, чтобы свечение не срезалось краем
+    GLOW_LAYERS = 6    # сколько слоёв в мягком свечении (белая полоса)
+    GLOW_PEAK = 85     # плотность самого ближнего слоя
+    GLOW_LAYERS_TIGHT = 3   # слоёв в узком свечении (красная полоса)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._ratio = 0.0
+        self._accent = QColor(ACCENT)
+        self._glassy = True
+        self._anim = None
+        self.setFixedHeight(self.TRACK_H + self.PAD * 2)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    # --- значение ---------------------------------------------------------
+
+    def ratio(self):
+        """Доля заполнения: 0.0 — пусто, 1.0 — полностью."""
+        return self._ratio
+
+    def set_ratio(self, ratio, animate=True, duration=450):
+        """Поставить новую долю; по умолчанию полоса доезжает плавно."""
+        ratio = max(0.0, min(1.0, float(ratio)))
+        prev = self._anim
+        if prev is not None:
+            prev.stop()
+            self._anim = None
+        old = self._ratio
+        if not animate or abs(old - ratio) < 0.0008:
+            self._ratio = ratio
+            self.update()
+            return
+        self._anim = tween_value(self._set_ratio, old, ratio, duration,
+                                 _EASE_INOUT_CUBIC)
+
+    def _set_ratio(self, value):
+        self._ratio = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def set_accent(self, color, glassy=True):
+        """
+        Цвет заливки и вид полоски.
+
+        glassy=True — стеклянная полоса с узким свечением по кромке (красная
+        шкала выполненной цели). glassy=False — простая полоса с мягким
+        широким свечением (белая шкала прогресса).
+        """
+        c = QColor(color)
+        if c == self._accent and glassy == self._glassy:
+            return
+        self._accent = c
+        self._glassy = bool(glassy)
+        self.update()
+
+    # --- отрисовка --------------------------------------------------------
+
+    def _track_rect(self):
+        return QRectF(self.SIDE, float(self.PAD),
+                      max(1.0, self.width() - self.SIDE * 2), float(self.TRACK_H))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+
+        track = self._track_rect()
+        radius = self.TRACK_H / 2.0
+        p.setBrush(QColor(255, 255, 255, 13))
+        p.drawRoundedRect(track, radius, radius)
+
+        ratio = self._ratio
+        if ratio <= 0.002:
+            p.end()
+            return
+
+        color = QColor(self._accent)
+        # Свечение всегда того же цвета, что и заливка: белая полоса светится
+        # белым, красная — красным.
+        strength = 1.0
+
+        width = track.width() * ratio
+        fill = QRectF(track.left(), track.top(),
+                      max(float(self.TRACK_H), width), float(self.TRACK_H))
+
+        if self._glassy:
+            # Красная полоса — стеклянная трубка: узкое свечение по кромке,
+            # объёмный градиент и ровный отслеск сверху.
+            layers = self.GLOW_LAYERS_TIGHT
+            for i in range(layers, 0, -1):
+                spread = float(i)
+                halo = QRectF(fill.left() - spread * 0.5,
+                              fill.top() - spread * 0.6,
+                              fill.width() + spread, fill.height() + spread * 1.2)
+                c = QColor(color)
+                c.setAlpha(int(self.GLOW_PEAK * strength
+                               * (layers + 1 - i) ** 2 / float(layers ** 2)))
+                p.setBrush(c)
+                p.drawRoundedRect(halo, halo.height() / 2.0, halo.height() / 2.0)
+
+            # Заливка ровная: ни светлого верха, ни бликов — чистый цвет.
+            p.setBrush(QBrush(color))
+            p.drawRoundedRect(fill, radius, radius)
+            p.end()
+            return
+
+        # Белая полоса — как раньше: мягкое широкое свечение и простой
+        # градиент, без стеклянного отслеска.
+        layers = self.GLOW_LAYERS
+        for i in range(layers, 0, -1):
+            spread = float(i)
+            halo = QRectF(fill.left() - spread * 0.4, fill.top() - spread,
+                          fill.width() + spread * 0.8, fill.height() + spread * 2)
+            c = QColor(color)
+            c.setAlpha(int(self.GLOW_PEAK * strength
+                           * (layers + 1 - i) ** 2 / float(layers ** 2)))
+            p.setBrush(c)
+            p.drawRoundedRect(halo, halo.height() / 2.0, halo.height() / 2.0)
+
+        top = QColor(color).lighter(112)
+        bottom = QColor(color).darker(118)
+        grad = QLinearGradient(fill.topLeft(), fill.bottomLeft())
+        grad.setColorAt(0.0, top)
+        grad.setColorAt(1.0, bottom)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(fill, radius, radius)
+
+        # Блик у края заливки: полоса выглядит живой, а не «нарисованной».
+        head = QPointF(fill.right(), fill.center().y())
+        halo_r = self.TRACK_H * 1.8
+        head_color = QColor(color).lighter(145)
+        head_color.setAlpha(int(90 * strength))
+        glow = QRadialGradient(head, halo_r)
+        glow.setColorAt(0.0, head_color)
+        glow.setColorAt(1.0, QColor(head_color.red(), head_color.green(),
+                                    head_color.blue(), 0))
+        p.setBrush(QBrush(glow))
+        p.drawEllipse(head, halo_r, halo_r)
         p.end()
 
 
@@ -1107,7 +1320,7 @@ class CircleProgress(QWidget):
 
         self._draw_breaks(p, cx, cy, flash)
 
-        font = QFont("Segoe UI", 20)
+        font = QFont(UI_FONT, 20)
         font.setBold(True)
         p.setFont(font)
         if flash > 0.01:
@@ -1117,7 +1330,7 @@ class CircleProgress(QWidget):
         p.drawText(QRectF(cx - 80, cy - 34, 160, 44), Qt.AlignCenter,
                    f"{round(self._value * 100)}%")
 
-        font = QFont("Segoe UI", 9)
+        font = QFont(UI_FONT, 9)
         p.setFont(font)
         p.setPen(QColor(MUTED))
         p.drawText(QRectF(cx - 80, cy + 8, 160, 22), Qt.AlignCenter, self._caption)
@@ -1199,7 +1412,7 @@ class MonthGraph(QWidget):
         first, days = calendar.monthrange(self.year, self.month)
         today = store.current_day()
 
-        font = QFont("Segoe UI", 6)
+        font = QFont(UI_FONT, 6)
         p.setFont(font)
         p.setPen(QColor(160, 160, 170, 170))
         for i, name in enumerate(["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]):
@@ -1257,11 +1470,20 @@ class TaskCheck(QWidget):
         self._clickable = True
         self._pop = 1.0          # насколько «прорисована» галочка: 0..1
         self._anim = None
-        self._font = QFont("Segoe UI", 9)
+        self._font = QFont(UI_FONT, 9)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setFixedHeight(24)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # Галочка рисуется каждый кадр (окно полупрозрачное), поэтому путь и
+        # обрезанный текст считаем один раз, а не на каждой отрисовке.
+        self._check_path = QPainterPath()
+        self._check_path.moveTo(3.5, 8)
+        self._check_path.lineTo(6.5, 11)
+        self._check_path.lineTo(11.5, 4.5)
+        self._check_length = self._check_path.length()
+        self._elided = None
+        self._elided_width = -1
 
     def _get_pop(self):
         return self._pop
@@ -1329,24 +1551,80 @@ class TaskCheck(QWidget):
             pen = QPen(QColor("#0a0a0c"), 1.8)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
+            if self._pop < 0.999:
+                # Пока галочка прорисовывается — режем штрих пунктиром, а
+                # смещением двигаем начало штриха. Когда прорисовка кончена,
+                # пунктир не нужен: он заметно удорожает отрисовку.
+                pen.setDashPattern([self._check_length, self._check_length])
+                pen.setDashOffset(self._check_length * (1 - self._pop))
             p.setPen(pen)
-            path = QPainterPath()
-            path.moveTo(3.5, 8)
-            path.lineTo(6.5, 11)
-            path.lineTo(11.5, 4.5)
-            # Галочка «прорисовывается» слева направо: длину штриха режем
-            # пунктиром, а смещением двигаем начало штриха.
-            length = path.length()
-            pen.setDashPattern([length, length])
-            pen.setDashOffset(length * (1 - self._pop))
-            p.setPen(pen)
-            p.drawPath(path)
+            p.drawPath(self._check_path)
 
         p.setFont(self._font)
         p.setPen(QColor(TEXT))
         rect = QRectF(22, 0, max(0, self.width() - 22), self.height())
-        text = p.fontMetrics().elidedText(self._text, Qt.ElideRight, int(rect.width()))
-        p.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, self._elided_text(rect.width()))
+
+    def _elided_text(self, width):
+        """Обрезанный по ширине текст задачи — считаем только при изменении."""
+        width = int(width)
+        if self._elided is None or self._elided_width != width:
+            self._elided = self.fontMetrics().elidedText(self._text, Qt.ElideRight, width)
+            self._elided_width = width
+        return self._elided
+
+
+class IconButton(QWidget):
+    """
+    Лёгкая кнопка-иконка — крестик у задачи.
+
+    Обычная кнопка Qt со стилями рисуется через QStyleSheetStyle: в списке
+    задач их десятки, и каждая перерисовывается каждый кадр (окно
+    полупрозрачное). Этот виджет рисует сам — два штриха и ничего больше.
+    """
+
+    clicked = Signal()
+
+    def __init__(self, text="×", parent=None):
+        super().__init__(parent)
+        self._text = text
+        self._hover = False
+        self._press = False
+        self.setFixedSize(22, 24)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._press = True
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._press:
+            self._press = False
+            self.update()
+            self.clicked.emit()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._press:
+            color = QColor(RED)
+        elif self._hover:
+            color = QColor(TEXT)
+        else:
+            color = QColor(MUTED)
+        pen = QPen(color, 1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawText(self.rect(), Qt.AlignCenter, self._text)
 
 
 class FoldLabel(QLabel):
@@ -1533,7 +1811,7 @@ class PendingGoalRow(QFrame):
         lay.setSpacing(6)
 
         self.title = QLabel(goal.get("title", ""))
-        font = QFont("Segoe UI", 10)
+        font = QFont(UI_FONT, 10)
         self.title.setFont(font)
         self.title.setStyleSheet(f"color: {TEXT};")
         self.title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -1630,26 +1908,48 @@ class PendingGoalRow(QFrame):
         self.refresh_tasks()
 
     def refresh_tasks(self):
-        """Перерисовать список задач цели и счётчик рядом с названием."""
+        """Список задач цели: обновляем на месте, без полной перерисовки."""
         tasks = self.goal.get("tasks") or []
-        while self.tasks_box.count() > 0:
-            item = self.tasks_box.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+        rows = getattr(self, "_task_labels", None)
+        if rows is None:
+            rows = {}
+            self._task_labels = rows
+        ids = [t.get("id") for t in tasks]
+
+        # 1. ушедшие задачи растворяются
+        for tid in list(rows.keys()):
+            if tid in ids:
+                continue
+            label = rows.pop(tid)
+            animate_out(label, parent=self,
+                        done=lambda l=label: self._drop_task_label(l))
+
+        # 2. новые появляются, прежние обновляются на месте
         for task in tasks:
-            label = QLabel()
+            tid = task.get("id")
             day = store.parse_date(task.get("date"))
             text = f"• {task.get('title', '')}"
             if day:
                 text += f"   {day.strftime('%d.%m')}"
-            label.setText(text)
-            label.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
-            self.tasks_box.addWidget(label)
+            label = rows.get(tid)
+            if label is None:
+                label = QLabel(text)
+                label.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
+                rows[tid] = label
+                self.tasks_box.addWidget(label)
+                animate_in(label, parent=self)
+            elif label.text() != text:
+                label.setText(text)
+
         self.count.setText(f"{len(tasks)} " + plural_tasks(len(tasks)))
-        self.count.setVisible(bool(tasks))
+        set_shown(self.count, bool(tasks))
         keep_text_height(self.count)
+
+    def _drop_task_label(self, label):
+        """Убрать подпись задачи из вёрстки и удалить."""
+        self.tasks_box.removeWidget(label)
+        label.setParent(None)
+        label.deleteLater()
 
     def refresh(self):
         """Обновить строку на месте: название, задачи и кнопка принятия."""
@@ -1658,11 +1958,16 @@ class PendingGoalRow(QFrame):
         self.refresh_tasks()
         paused = bool(self.goal.get("paused_at"))
         self.btn_ok.setText("Пауза" if paused else "✓ Принять")
-        self.btn_ok.setObjectName("accept" if paused else "light")
+        # Стиль кнопки меняем, только когда он реально другой: unpolish/polish
+        # заставляют Qt перерисовать виджет, и на ровном месте кнопка «моргала».
+        name = "accept" if paused else "light"
+        if getattr(self, "_ok_name", None) != name:
+            self._ok_name = name
+            self.btn_ok.setObjectName(name)
+            self.btn_ok.style().unpolish(self.btn_ok)
+            self.btn_ok.style().polish(self.btn_ok)
         self.btn_ok.setToolTip("Вернуть цель в работу" if paused
                                else "Принять цель к выполнению")
-        self.btn_ok.style().unpolish(self.btn_ok)
-        self.btn_ok.style().polish(self.btn_ok)
 
     def toggle_panel(self):
         """Раскрыть или свернуть панель с задачами."""
@@ -1689,8 +1994,11 @@ class PendingGoalRow(QFrame):
         # длинное название не ломает строку — обрезаем многоточием
         metrics = self.title.fontMetrics()
         width = max(10, self.title.width())
-        self.title.setText(
-            metrics.elidedText(self.goal.get("title", ""), Qt.ElideRight, width))
+        text = metrics.elidedText(self.goal.get("title", ""), Qt.ElideRight, width)
+        # Меняем текст, только если он действительно другой: setText внутри
+        # paintEvent иначе вызывает перерисовку по кругу и строку «дёргает».
+        if self.title.text() != text:
+            self.title.setText(text)
 
 
 class HiddenGoalRow(QFrame):
@@ -1720,7 +2028,7 @@ class HiddenGoalRow(QFrame):
         lay.setSpacing(6)
 
         self.title = QLabel(goal.get("title", ""))
-        font = QFont("Segoe UI", 10)
+        font = QFont(UI_FONT, 10)
         self.title.setFont(font)
         self.title.setStyleSheet(f"color: {MUTED};")
         self.title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -1754,8 +2062,9 @@ class HiddenGoalRow(QFrame):
         super().paintEvent(event)
         metrics = self.title.fontMetrics()
         width = max(10, self.title.width())
-        self.title.setText(
-            metrics.elidedText(self.goal.get("title", ""), Qt.ElideRight, width))
+        text = metrics.elidedText(self.goal.get("title", ""), Qt.ElideRight, width)
+        if self.title.text() != text:
+            self.title.setText(text)
 
 
 # --- своя шапка окна и рамка ------------------------------------------------
@@ -1847,13 +2156,14 @@ class TitleBar(QWidget):
         lay.setSpacing(10)
 
         icon = QLabel()
-        pix = QPixmap(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"))
+        icon_path = paths.icon_file()
+        pix = QPixmap(icon_path) if icon_path else QPixmap()
         if not pix.isNull():
             icon.setPixmap(pix.scaled(22, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         lay.addWidget(icon)
 
         self.title = QLabel("Цели и задачи")
-        font = QFont("Segoe UI", 10)
+        font = QFont(UI_FONT, 10)
         font.setBold(True)
         self.title.setFont(font)
         self.title.setStyleSheet(f"color: {TEXT};")
@@ -1983,7 +2293,9 @@ class GoalCard(QFrame):
         self.goal = goal
         self.task_filter = task_filter
         self.new_task_date = new_task_date
-        self._task_editor = None   # строка ввода новой задачи, если открыта
+        self._filter_key = new_task_date      # день, который показывает карточка
+        self._filter_goal_day = goal.get("date")
+        self._task_rows = {}       # id задачи -> виджет её строки
         self.setObjectName("card")
         # Стеклянная карточка: полупрозрачная, сквозь неё видно размытый фон.
         # Верхняя граница светлее — это блик стекла.
@@ -2000,7 +2312,7 @@ class GoalCard(QFrame):
         head.setSpacing(2)
         self.title = QLabel()
         self.title.setWordWrap(True)
-        font = QFont("Segoe UI", 11)
+        font = QFont(UI_FONT, 11)
         font.setBold(True)
         self.title.setFont(font)
         head.addWidget(self.title, 1)
@@ -2033,14 +2345,16 @@ class GoalCard(QFrame):
         # шкала
         bar_row = QHBoxLayout()
         bar_row.setSpacing(6)
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(6)
-        self.bar.setStyleSheet(
-            f"QProgressBar {{ background: {GLASS_CARD2}; border: none; border-radius: 3px; }}"
-            f"QProgressBar::chunk {{ background: {ACCENT}; border: none; border-radius: 3px; }}")
+        self.bar = SmoothBar()
         self.percent = QLabel()
         self.percent.setStyleSheet(f"color: {MUTED}; font-size: 8pt;")
+        self.percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        # Ширину подписи фиксируем: иначе при смене текста («3 из 5 · 40 %»
+        # → «цель выполнена») полоса меняет длину и её край дёргается.
+        metrics = self.percent.fontMetrics()
+        self.percent.setFixedWidth(
+            max(metrics.horizontalAdvance("цель выполнена"),
+                metrics.horizontalAdvance("00 из 00 · 100%")) + 4)
         bar_row.addWidget(self.bar, 1)
         bar_row.addWidget(self.percent)
         root.addLayout(bar_row)
@@ -2050,12 +2364,45 @@ class GoalCard(QFrame):
         self.tasks_box.setSpacing(1)
         root.addLayout(self.tasks_box)
 
+        # --- отдельная строка ввода новой задачи ---------------------------
+        # Живёт своей строкой и появляется только по запросу (кнопка
+        # «+ Задача»). Раньше строка ввода была частью tasks_box, и при
+        # пересборке списка (build_tasks) её удаляли вместе с полем — после
+        # первой сохранённой задачи кнопка переставала работать.
+        # Даты тут нет: день задачи берётся у цели, а поменять его можно
+        # потом в самой строке задачи.
+        self.task_input = QWidget()
+        in_lay = QHBoxLayout(self.task_input)
+        in_lay.setContentsMargins(0, 2, 0, 0)
+        in_lay.setSpacing(4)
+
+        self.task_edit = QLineEdit()
+        self.task_edit.setPlaceholderText("Новая задача")
+        self.task_edit.setFixedHeight(24)
+        in_lay.addWidget(self.task_edit, 1)
+
+        self.task_add = SmoothButton("+")
+        self.task_add.setObjectName("primary")
+        self.task_add.setFixedWidth(26)
+        self.task_add.setFixedHeight(24)
+        self.task_add.setToolTip("Добавить задачу")
+        self.task_add.setEnabled(False)
+        in_lay.addWidget(self.task_add)
+        root.addWidget(self.task_input)
+        self.task_input.setVisible(False)
+
+        self.task_edit.textChanged.connect(self._on_task_text_changed)
+        self.task_edit.returnPressed.connect(self.submit_task)
+        self.task_add.clicked.connect(self.submit_task)
+        self.task_edit.installEventFilter(self)
+
         # низ
         foot = QHBoxLayout()
         foot.setSpacing(4)
         self.btn_task = SmoothButton("+ Задача")
         self.btn_task.setObjectName("ghost")
         self.btn_task.setFixedHeight(24)
+        self.btn_task.setToolTip("Добавить задачу к цели")
         self.btn_pause = SmoothButton("Пауза")
         self.btn_pause.setObjectName("ghost")
         self.btn_pause.setFixedHeight(24)
@@ -2086,9 +2433,28 @@ class GoalCard(QFrame):
         self.build_tasks()
         self.refresh()
 
+    def set_filter(self, key, goal_day=None):
+        """
+        Перевести карточку на другой день.
+
+        Карточка при смене дня не пересоздаётся: меняется только день,
+        который она показывает. Так список не «прыгает», а мягко
+        перетекает — задачи уходят и приходят анимацией.
+        """
+        self._filter_key = key
+        self._filter_goal_day = goal_day
+        self.new_task_date = key
+
     def visible_tasks(self):
         """Задачи цели, которые показываем (с учётом фильтра дня)."""
         tasks = self.goal.get("tasks") or []
+        key = self._filter_key
+        if key is not None:
+            # Задача дня цели (без даты) показывается вместе с задачами дня.
+            gday = self._filter_goal_day
+            return [t for t in tasks
+                    if t.get("date") == key
+                    or (t.get("date") is None and gday == key)]
         if self.task_filter:
             return [t for t in tasks if self.task_filter(t)]
         return tasks
@@ -2097,11 +2463,15 @@ class GoalCard(QFrame):
         """
         Отпечаток видимых задач.
 
-        По нему видно, изменился ли список задач: если не изменился, строки
-        пересоздавать не нужно — иначе любое добавление задачи в одной цели
+        По нему видно, изменился ли СОСТАВ списка: если не изменился, строки
+        не пересоздаём — иначе любое добавление задачи в одной цели
         перерисовывало бы задачи во всех карточках (это и было причиной лагов).
+
+        Состояние «выполнено» сюда не входит: галочка обновляет себя сама и
+        прорисовывается с анимацией — если бы строку пересоздавали, анимация
+        бы пропадала.
         """
-        return tuple((t.get("id"), bool(t.get("done")), t.get("date"))
+        return tuple((t.get("id"), t.get("date"))
                      for t in self.visible_tasks())
 
     def _on_done_toggled(self, checked):
@@ -2117,89 +2487,92 @@ class GoalCard(QFrame):
                 return
         self.goalFinished.emit(self.goal["id"], checked)
 
+    def _on_task_text_changed(self, text):
+        """Кнопка «+» активна, только когда в поле есть текст."""
+        self.task_add.setEnabled(bool(text.strip()))
+
+    def eventFilter(self, obj, event):
+        """Esc в строке ввода — закрыть её без сохранения."""
+        if obj is self.task_edit and event.type() == QEvent.KeyPress \
+                and event.key() == Qt.Key_Escape:
+            self.close_task_editor()
+            return True
+        return super().eventFilter(obj, event)
+
     def open_task_editor(self):
-        """Показать строку ввода новой задачи прямо под списком задач."""
-        if self._task_editor is not None:
-            self._task_editor.findChild(QLineEdit).setFocus()
-            return
-
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        edit = QLineEdit()
-        edit.setPlaceholderText("Что нужно сделать?")
-        edit.setFixedHeight(26)
-        date_edit = QDateEdit(QDate(store.current_day().year, store.current_day().month, store.current_day().day))
-        date_edit.setDisplayFormat("dd.MM")
-        date_edit.setCalendarPopup(True)
-        date_edit.setFixedWidth(62)
-        date_edit.setFixedHeight(26)
-        if self.new_task_date:
-            day = store.parse_date(self.new_task_date)
-            if day:
-                date_edit.setDate(QDate(day.year, day.month, day.day))
-        save = SmoothButton("Сохранить")
-        save.setObjectName("primary")
-        save.setFixedHeight(26)
-        save.setEnabled(False)
-
-        layout.addWidget(edit, 1)
-        layout.addWidget(date_edit)
-        layout.addWidget(save)
-        self.tasks_box.addWidget(row)
-        self._task_editor = row
-
-        edit.textChanged.connect(lambda t: save.setEnabled(bool(t.strip())))
-        edit.returnPressed.connect(self.submit_task)
-        save.clicked.connect(self.submit_task)
-        edit.setFocus()
+        """Показать строку ввода новой задачи (она своя, список не трогаем)."""
+        self.task_input.setVisible(True)
+        self.task_edit.setFocus()
+        self.task_edit.selectAll()
 
     def submit_task(self):
-        """Сохранить новую задачу (или закрыть строку, если текста нет)."""
-        if self._task_editor is None:
+        """Добавить задачу из своей строки ввода."""
+        title = self.task_edit.text().strip()
+        if not title:
             return
-        edit = self._task_editor.findChild(QLineEdit)
-        title = edit.text().strip() if edit else ""
-        if title:
-            date_edit = self._task_editor.findChild(QDateEdit)
-            date_str = date_edit.date().toString("yyyy-MM-dd") if date_edit else None
-            self.taskSubmitted.emit(self.goal["id"], title, date_str)
-        else:
-            self.close_task_editor()
+        # День задачи — день цели. Поменять его можно потом в строке задачи.
+        date_str = self.new_task_date or store.current_day().isoformat()
+        self.taskSubmitted.emit(self.goal["id"], title, date_str)
+        self.close_task_editor()
 
     def close_task_editor(self):
         """Убрать строку ввода, ничего не сохраняя."""
-        if self._task_editor is not None:
-            self.tasks_box.removeWidget(self._task_editor)
-            self._task_editor.setParent(None)
-            self._task_editor.deleteLater()
-            self._task_editor = None
+        self.task_edit.clear()
+        self.task_input.setVisible(False)
 
     def _animate_bar(self, value):
         """Шкала доезжает до нового значения плавно, а не скачком."""
-        old = self.bar.value()
-        # Прежняя анимация могла ещё идти — её надо остановить, иначе две
-        # анимации спорят за значение и шкала не доезжает до конца.
-        prev = getattr(self, "_bar_anim", None)
-        if prev is not None:
-            prev.stop()
-            self._bar_anim = None
-        if old == value:
-            self.bar.setValue(value)
-            return
-        # В конце ставим верное значение наверняка: если анимация не сработает
-        # (виджет скрыт), шкала всё равно покажет правильный процент.
-        self._bar_anim = tween_value(lambda v: self.bar.setValue(int(round(v))),
-                                     old, value, 450, _EASE_INOUT_CUBIC,
-                                     done=lambda: self.bar.setValue(value))
+        # Плавность обеспечивает сама шкала: она едет по кривой и рисует
+        # заливку с мягкими краями и ореолом, поэтому длина и свечение
+        # меняются вместе, а не рывком.
+        self.bar.set_ratio(max(0.0, min(1.0, value / 100.0)))
+
+    def _make_task_row(self, task):
+        """Собрать строку одной задачи: галочка, день и крестик."""
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        check = TaskCheck(task.get("title", ""), task.get("done", False))
+        check.set_clickable(not self.goal.get("done"))
+        check.toggled.connect(
+            lambda checked, t=task: self.taskToggled.emit(self.goal["id"], t["id"], checked))
+        lay.addWidget(check, 1)
+
+        # день, на который запланирована задача
+        date_edit = QDateEdit()
+        date_edit.setCalendarPopup(True)
+        date_edit.setDisplayFormat("dd.MM")
+        date_edit.setFixedWidth(62)
+        date_edit.setFixedHeight(24)
+        date_edit.setMinimumDate(QDate(2000, 1, 1))
+        date_edit.setSpecialValueText("—")
+        planned = store.parse_date(task.get("date"))
+        date_edit.setDate(QDate(planned.year, planned.month, planned.day) if planned
+                         else QDate(2000, 1, 1))
+        date_edit.dateChanged.connect(
+            lambda _d, g=self.goal, t=task, de=date_edit: self._on_date_changed(g, t, de))
+        lay.addWidget(date_edit)
+
+        remove = IconButton("×")
+        remove.setToolTip("Удалить задачу")
+        remove.clicked.connect(
+            lambda t=task: self.taskDeleted.emit(self.goal["id"], t["id"]))
+        lay.addWidget(remove)
+
+        # запоминаем детали строки: по ним обновляем день на ходу
+        row._task_id = task.get("id")
+        row._task_date = task.get("date")
+        row._task_check = check
+        row._task_date_edit = date_edit
+        return row
 
     def build_tasks(self, force=False):
         """
-        Пересоздать список задач (после добавления/удаления задачи).
+        Пересоздать список задач цели.
 
-        Если список задач не изменился — ничего не трогаем: виджеты даты
+        Если состав списка не изменился — ничего не трогаем: виджеты даты
         (QDateEdit) тяжёлые, и пересоздавать их ради пустоты нельзя.
         """
         sig = self.tasks_signature()
@@ -2207,43 +2580,61 @@ class GoalCard(QFrame):
             return
         self._tasks_sig = sig
         clear_layout(self.tasks_box)
+        self._task_rows = {}
         for task in self.visible_tasks():
-            row = QWidget()
-            lay = QHBoxLayout(row)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(4)
-
-            check = TaskCheck(task.get("title", ""), task.get("done", False))
-            check.set_clickable(not self.goal.get("done"))
-            check.toggled.connect(
-                lambda checked, t=task: self.taskToggled.emit(self.goal["id"], t["id"], checked))
-            lay.addWidget(check, 1)
-
-            # день, на который запланирована задача
-            date_edit = QDateEdit()
-            date_edit.setCalendarPopup(True)
-            date_edit.setDisplayFormat("dd.MM")
-            date_edit.setFixedWidth(62)
-            date_edit.setFixedHeight(24)
-            date_edit.setMinimumDate(QDate(2000, 1, 1))
-            date_edit.setSpecialValueText("—")
-            planned = store.parse_date(task.get("date"))
-            date_edit.setDate(QDate(planned.year, planned.month, planned.day) if planned
-                             else QDate(2000, 1, 1))
-            date_edit.dateChanged.connect(
-                lambda _d, g=self.goal, t=task, de=date_edit: self._on_date_changed(g, t, de))
-            lay.addWidget(date_edit)
-
-            remove = SmoothButton("×")
-            remove.setObjectName("ghost")
-            remove.setFixedWidth(22)
-            remove.setFixedHeight(24)
-            remove.setToolTip("Удалить задачу")
-            remove.clicked.connect(
-                lambda _, t=task: self.taskDeleted.emit(self.goal["id"], t["id"]))
-            lay.addWidget(remove)
-
+            row = self._make_task_row(task)
+            self._task_rows[task.get("id")] = row
             self.tasks_box.addWidget(row)
+
+    def sync_tasks(self):
+        """
+        Обновить список задач по частям, с анимацией.
+
+        Новая задача появляется (высота 0 → своя, прозрачность 0 → 1),
+        удалённая исчезает (в обратную сторону). Остальные строки не трогаем:
+        иначе при большом числе задач весь список пересоздавался бы, строки
+        мигали, а список дёргался.
+        """
+        visible = self.visible_tasks()
+        ids = [t.get("id") for t in visible]
+
+        # 1. ушедшие задачи — плавно исчезают
+        for tid, row in list(self._task_rows.items()):
+            if tid in ids:
+                continue
+            self._task_rows.pop(tid, None)
+            self._animate_row_out(row)
+
+        # 2. новые задачи — плавно появляются
+        for task in visible:
+            tid = task.get("id")
+            row = self._task_rows.get(tid)
+            if row is None:
+                row = self._make_task_row(task)
+                self._task_rows[tid] = row
+                self.tasks_box.addWidget(row)
+                animate_in(row, parent=self)
+            elif row._task_date != task.get("date"):
+                # день задачи поменялся — обновляем дату на месте, строку не
+                # пересоздаём, чтобы не прервать анимацию галочки
+                row._task_date = task.get("date")
+                planned = store.parse_date(task.get("date"))
+                de = row._task_date_edit
+                de.blockSignals(True)
+                de.setDate(QDate(planned.year, planned.month, planned.day) if planned
+                           else QDate(2000, 1, 1))
+                de.blockSignals(False)
+
+        self._tasks_sig = self.tasks_signature()
+
+    def _animate_row_out(self, row):
+        """Строка задачи исчезает: высота и прозрачность идут к нулю."""
+        def drop():
+            self.tasks_box.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+
+        animate_out(row, parent=self, done=drop)
 
     def _on_date_changed(self, goal, task, date_edit):
         """Дата изменилась — сообщаем наружу (None — день не назначен)."""
@@ -2276,18 +2667,14 @@ class GoalCard(QFrame):
 
         note = goal.get("note", "")
         self.note.setText(note)
-        self.note.setVisible(bool(note))
+        set_shown(self.note, bool(note))
 
         # Шкала по задачам — белая; красной становится только у выполненной цели.
         chunk = ACCENT if done_goal else TEXT
+        # Красная полоса — стеклянная, с узким свечением по кромке; белая —
+        # с прежним мягким широким свечением.
+        self.bar.set_accent(chunk, glassy=done_goal)
         self._animate_bar(int(round(progress * 100)))
-        bar_style = (f"QProgressBar {{ background: {GLASS_CARD2}; border: none; "
-                     f"border-radius: 4px; }}"
-                     f"QProgressBar::chunk {{ background: {chunk}; border: none; "
-                     f"border-radius: 4px; }}")
-        if getattr(self, "_bar_style", None) != bar_style:
-            self._bar_style = bar_style
-            self.bar.setStyleSheet(bar_style)
         if done_goal:
             # Закрытая цель всегда на 100%, даже если задач у неё не было.
             self.percent.setText("цель выполнена")
@@ -2307,6 +2694,13 @@ class GoalCard(QFrame):
         self.btn_done.setChecked(done_goal)
         self.btn_done.blockSignals(False)
         self.btn_done.setText("✓ Выполнено" if done_goal else "✓ Цель выполнена")
+        # У закрытой цели задачи больше не переключаются — галочки гасим на
+        # месте, строки не пересоздаём (иначе пропала бы анимация).
+        clickable = not done_goal
+        for row in getattr(self, "_task_rows", {}).values():
+            check = getattr(row, "_task_check", None)
+            if check is not None:
+                check.set_clickable(clickable)
         locked = store.goal_locked(self.goal)
         if done_goal:
             can_undo = not locked
@@ -2790,13 +3184,19 @@ class IntroOverlay(QWidget):
         """Жирный шрифт для надписи: грузим файл напрямую — так он точно тот."""
         if cls._FONT_FILE:
             return cls._FONT_FILE
+        # Inter уже подключён в register_fonts() — берём его, не грузим заново.
+        if "Inter" in QFontDatabase.families():
+            cls._FONT_FILE = "Inter"
+            return cls._FONT_FILE
         candidates = [
+            # Шрифт рядом с программой — работает на любой системе.
+            os.path.join(paths.resource_dir(), "fonts", "Inter-Black.ttf"),
             r"C:\Windows\Fonts\Inter-Black.ttf",
             r"C:\Windows\Fonts\ArchivoNarrow-Bold.ttf",
             r"C:\Windows\Fonts\Anton-Regular.ttf",
             r"C:\Windows\Fonts\BarlowCondensed-Black.ttf",
         ]
-        family = "Segoe UI"
+        family = UI_FONT
         for path in candidates:
             if not os.path.exists(path):
                 continue
@@ -2939,11 +3339,15 @@ class GlitchOverlay(QWidget):
         помехи продолжают нарастать с каждой закрытой целью сверх плана.
         """
         self._level = max(0.0, float(level))
+        # Показывать и поднимать слой только при реальном изменении состояния:
+        # повторный raise_ без нужды дёргает окно и заметно моргает.
         if self._level > 0.01:
-            self.show()
-            self.raise_()
+            if not self.isVisible():
+                self.show()
+                self.raise_()
         elif time.monotonic() >= self._until:
-            self.hide()
+            if self.isVisible():
+                self.hide()
         self._sync_timer()
         self.update()
 
@@ -3108,8 +3512,8 @@ class MainWindow(QMainWindow):
         # иначе размытия за ним не видно.
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        app_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico")
-        if os.path.exists(app_icon):
+        app_icon = paths.icon_file()
+        if app_icon:
             self.setWindowIcon(QIcon(app_icon))
 
         root = Backdrop()
@@ -3541,7 +3945,7 @@ class MainWindow(QMainWindow):
         panel_box.setSpacing(8)
 
         self.month_title = QLabel()
-        font = QFont("Segoe UI", 10)
+        font = QFont(UI_FONT, 10)
         font.setBold(True)
         self.month_title.setFont(font)
         panel_box.addWidget(self.month_title)
@@ -3560,7 +3964,7 @@ class MainWindow(QMainWindow):
         pct_col.setContentsMargins(0, 2, 0, 0)
 
         self.period_pct = QLabel("0%")
-        pct_font = QFont("Segoe UI", 19)
+        pct_font = QFont(UI_FONT, 19)
         pct_font.setBold(True)
         self.period_pct.setFont(pct_font)
         self.period_pct.setStyleSheet(f"color: {GREEN};")
@@ -3588,8 +3992,13 @@ class MainWindow(QMainWindow):
         box.addWidget(self.btn_new)
         box.addStretch(1)
 
-        hint = QLabel("Данные хранятся в data.json рядом с программой.\n"
-                      "Скопируй этот файл — и это твоя резервная копия.")
+        if paths.IS_MAC:
+            hint = QLabel("Данные хранятся в data.json в папке\n"
+                          "Application Support в папке твоего пользователя.\n"
+                          "Скопируй этот файл — и это твоя резервная копия.")
+        else:
+            hint = QLabel("Данные хранятся в data.json рядом с программой.\n"
+                          "Скопируй этот файл — и это твоя резервная копия.")
         hint.setStyleSheet(f"color: {MUTED}; font-size: 8pt;")
         hint.setWordWrap(True)
         box.addWidget(hint)
@@ -3607,7 +4016,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_prev_day)
 
         self.day_title = QLabel()
-        font = QFont("Segoe UI", 13)
+        font = QFont(UI_FONT, 13)
         font.setBold(True)
         self.day_title.setFont(font)
         row.addWidget(self.day_title)
@@ -3686,8 +4095,12 @@ class MainWindow(QMainWindow):
         # Серия закрытий: сколько дней подряд шли закрытия (цели или задачи).
         days = store.streak(self.store.goals)
         self.streak_info.setText(f"дней подряд: {days}")
-        self.streak_info.setStyleSheet(
-            f"color: {GREEN if days else MUTED}; font-size: 9pt;")
+        # Цвет меняем, только когда он реально другой: setStyleSheet
+        # заставляет Qt перерисовать подпись целиком.
+        streak_style = f"color: {GREEN if days else MUTED}; font-size: 9pt;"
+        if getattr(self, "_streak_style", None) != streak_style:
+            self._streak_style = streak_style
+            self.streak_info.setStyleSheet(streak_style)
     def update_day_header(self):
         """Подписи в шапке дня."""
         day = self.selected_day
@@ -3809,12 +4222,11 @@ class MainWindow(QMainWindow):
 
     def _make_card(self, goal, key):
         """Создать карточку цели и подключить её к окну."""
-        gkey = goal.get("date")
-        card = GoalCard(goal,
-                        task_filter=lambda t, k=key, g=gkey: (
-                            t.get("date") == k
-                            or (t.get("date") is None and g == k)),
-                        new_task_date=key)
+        card = GoalCard(goal, new_task_date=key)
+        # День, который показывает карточка, задаётся отдельно: при смене
+        # дня карточка не пересоздаётся, а просто переводится на другой
+        # день — иначе список дёргался бы целиком.
+        card.set_filter(key, goal.get("date"))
         card.taskToggled.connect(self.on_task_toggled)
         card.goalEdited.connect(self.edit_goal)
         card.goalDeleted.connect(self.delete_goal)
@@ -3892,16 +4304,15 @@ class MainWindow(QMainWindow):
             cards = {}
             self._cards = cards
         if getattr(self, "_cards_day", None) != key:
-            # Сменился день — прежние карточки не подходят, пересоздаём.
-            for card in list(cards.values()):
-                self._drop_card(card)
-            cards.clear()
+            # Сменился день. Карточки не пересоздаём: те, что остаются,
+            # просто переводятся на новый день (задачи уходят и приходят
+            # анимацией), ушедшие — растворяются, новые — появляются.
             self._cards_day = key
 
         self.accepted_title.setText(
             "Принятые цели" if not goals else f"Принятые цели · {len(goals)}")
         keep_text_height(self.accepted_title)
-        self.accepted_header.setVisible(bool(goals))
+        set_shown(self.accepted_header, bool(goals))
 
         wanted = [g["id"] for g in goals]
 
@@ -3923,7 +4334,11 @@ class MainWindow(QMainWindow):
                 animate_in(card, parent=self)
             else:
                 card.goal = goal
-                card.build_tasks()
+                card.set_filter(key, goal.get("date"))
+                # Список задач обновляем по частям: строки не пересоздаются,
+                # ушедшие растворяются, новые появляются. Полная перерисовка
+                # здесь дёргала бы всю карточку.
+                card.sync_tasks()
                 card.refresh()
 
         self._reorder_cards(wanted)
@@ -4162,32 +4577,27 @@ class MainWindow(QMainWindow):
         self.store.accept_goal(goal_id, self.selected_day.isoformat())
         self.unfold_accepted()
         self.refresh_data()
-        self.update_stats()
 
     def on_goal_paused(self, goal_id):
         """Пауза: цель остаётся на своём дне, но кнопка станет «Принять»."""
         self.store.pause_goal(goal_id)
         self.refresh_data()
-        self.update_stats()
 
     def on_goal_rejected(self, goal_id):
         """Отклонение: цель уходит обратно в непринятые."""
         self.store.reject_goal(goal_id)
         self.refresh_data()
-        self.update_stats()
 
     def on_goal_hidden(self, goal_id):
         """Цель скрыта: она уходит в блок «Скрытые цели» и исчезает из дня."""
         self.store.hide_goal(goal_id)
         self.refresh_data()
-        self.update_stats()
 
     def on_goal_restored(self, goal_id):
         """Цель возвращена из скрытых — она снова в списке непринятых."""
         self.store.unhide_goal(goal_id)
         self.unfold_pending()
         self.refresh_data()
-        self.update_stats()
 
     def on_pending_task_submitted(self, goal_id, title, date_str):
         """Задача добавлена к непринятой цели — обновляем её строку."""
@@ -4241,7 +4651,7 @@ class MainWindow(QMainWindow):
         card = self.card_of(goal_id)
         if card is not None:
             card.goal = self.store.find_goal(goal_id) or card.goal
-            card.build_tasks(force=True)
+            card.sync_tasks()
             card.refresh()
         else:
             self.render_cards()
@@ -4265,7 +4675,7 @@ class MainWindow(QMainWindow):
         if goal:
             for card in self.findChildren(GoalCard):
                 if card.goal.get("id") == goal_id:
-                    card.build_tasks()
+                    card.sync_tasks()
                     card.refresh()
                     break
         self.update_stats()
@@ -4275,7 +4685,7 @@ class MainWindow(QMainWindow):
         card = self.card_of(goal_id)
         if card is not None:
             card.goal = self.store.find_goal(goal_id) or card.goal
-            card.build_tasks(force=True)
+            card.sync_tasks()
             card.refresh()
         else:
             self.render_cards()
@@ -4316,6 +4726,7 @@ def acquire_single_instance():
 def run():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    register_fonts()                      # Inter из fonts/ (на macOS он обязателен)
     app.setStyleSheet(GLOBAL_QSS)
 
     server = acquire_single_instance()
@@ -4323,6 +4734,13 @@ def run():
         return                              # копия уже открыта — выходим
 
     window = MainWindow()
+
+    if paths.IS_MAC:
+        # На macOS у frameless-окна нет системного меню, поэтому Cmd+Q
+        # не работает сам — добавляем ярлык вручную.
+        from PySide6.QtGui import QKeySequence, QShortcut
+        quit_shortcut = QShortcut(QKeySequence("Meta+Q"), window)
+        quit_shortcut.activated.connect(app.quit)
 
     def on_connection():
         conn = server.nextPendingConnection()
