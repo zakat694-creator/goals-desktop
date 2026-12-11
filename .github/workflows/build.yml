@@ -31,7 +31,9 @@ jobs:
 
       - name: Pack archive
         run: |
-          Compress-Archive -Path dist\Goals\* -DestinationName "Goals-windows-x64-${{ github.ref_name }}.zip"
+          # Compress-Archive в PowerShell спотыкается о длинные пути внутри
+          # сборки PyInstaller. Упаковываем штатным zipfile из Python.
+          python -c "import shutil; shutil.make_archive('Goals-windows-x64-${{ github.ref_name }}', 'zip', 'dist/Goals')"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -47,18 +49,12 @@ jobs:
           generate_release_notes: true
 
   macos:
-    name: macOS ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            name: arm64
-            arch: arm64
-          - os: macos-15-intel
-            name: x64
-            arch: x86_64
+    # Одна сборка на Intel-раннере: и PySide6 (wheel universal2), и
+    # загрузчик PyInstaller содержат обе архитектуры, поэтому .app работает
+    # и на Intel, и на Apple Silicon. Arm64-раннеры приходится ждать в
+    # очереди по 15 минут, а он ничего не добавляет.
+    name: macOS universal (Intel + Apple Silicon)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -80,25 +76,33 @@ jobs:
       - name: Pack .app into zip
         run: |
           # ditto сохраняет симлинки и права внутри бандла — обычный zip ломает .app
-          ditto -c -k --sequesterRsrc --keepParent dist/Goals.app "Goals-macos-${{ matrix.arch }}-${{ github.ref_name }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/Goals.app "Goals-macos-universal-${{ github.ref_name }}.zip"
 
       - name: Make dmg
         run: |
-          hdiutil create -volname "Goals" -srcfolder dist/Goals.app -ov -format UDZO "Goals-macos-${{ matrix.arch }}-${{ github.ref_name }}.dmg"
+          # Стандартная заготовка: папка с приложением и ссылкой на
+          # /Applications, чтобы в готовом образе было видно, куда кидать.
+          mkdir -p staging
+          cp -R dist/Goals.app staging/
+          ln -s /Applications staging/Applications
+          # Если образ не собрался — не роняем весь job: .app в zip уже готов,
+          # его и приложим к релизу.
+          hdiutil create -volname "Goals" -srcfolder staging -ov -format UDZO "Goals-macos-universal-${{ github.ref_name }}.dmg" || echo "⚠️ dmg не собрался, отдаём .app в zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Goals-macos-${{ matrix.arch }}
+          name: Goals-macos-universal
           path: |
-            Goals-macos-${{ matrix.arch }}-*.zip
-            Goals-macos-${{ matrix.arch }}-*.dmg
+            Goals-macos-universal-*.zip
+            Goals-macos-universal-*.dmg
+          if-no-files-found: warn
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            Goals-macos-${{ matrix.arch }}-*.zip
-            Goals-macos-${{ matrix.arch }}-*.dmg
+            Goals-macos-universal-*.zip
+            Goals-macos-universal-*.dmg
           generate_release_notes: true
