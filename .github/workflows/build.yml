@@ -7,14 +7,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Нужен доступ на запись в репозиторий, чтобы опубликовать релиз по тегу.
+permissions:
+  contents: write
+
 jobs:
   windows:
     name: Windows x64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
 
@@ -41,24 +45,16 @@ jobs:
           name: Goals-windows-x64
           path: Goals-windows-x64-*.zip
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: Goals-windows-x64-*.zip
-          generate_release_notes: true
-
   macos:
-    # Одна сборка на Intel-раннере: и PySide6 (wheel universal2), и
-    # загрузчик PyInstaller содержат обе архитектуры, поэтому .app работает
-    # и на Intel, и на Apple Silicon. Arm64-раннеры приходится ждать в
-    # очереди по 15 минут, а он ничего не добавляет.
-    name: macOS universal (Intel + Apple Silicon)
-    runs-on: macos-15-intel
+    # Сборка под Apple Silicon. Пул arm64-раннеров заметно свободнее
+    # Intel'овского, а setup-python ставит arm64-Python — приложение
+    # получается нативным под M-чипы.
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
 
@@ -73,10 +69,15 @@ jobs:
       - name: Build app bundle
         run: pyinstaller --noconfirm --clean build.spec
 
+      - name: Report architecture
+        run: |
+          # Показывает в логах, какая архитектура попала в бандл
+          lipo -archs dist/Goals.app/Contents/MacOS/Goals || true
+
       - name: Pack .app into zip
         run: |
           # ditto сохраняет симлинки и права внутри бандла — обычный zip ломает .app
-          ditto -c -k --sequesterRsrc --keepParent dist/Goals.app "Goals-macos-universal-${{ github.ref_name }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/Goals.app "Goals-macos-arm64-${{ github.ref_name }}.zip"
 
       - name: Make dmg
         run: |
@@ -87,22 +88,34 @@ jobs:
           ln -s /Applications staging/Applications
           # Если образ не собрался — не роняем весь job: .app в zip уже готов,
           # его и приложим к релизу.
-          hdiutil create -volname "Goals" -srcfolder staging -ov -format UDZO "Goals-macos-universal-${{ github.ref_name }}.dmg" || echo "⚠️ dmg не собрался, отдаём .app в zip"
+          hdiutil create -volname "Goals" -srcfolder staging -ov -format UDZO "Goals-macos-arm64-${{ github.ref_name }}.dmg" || echo "⚠️ dmg не собрался, отдаём .app в zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Goals-macos-universal
+          name: Goals-macos-arm64
           path: |
-            Goals-macos-universal-*.zip
-            Goals-macos-universal-*.dmg
+            Goals-macos-arm64-*.zip
+            Goals-macos-arm64-*.dmg
           if-no-files-found: warn
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    # Релиз собирается отдельным job'ом, чтобы в него попали сразу и
+    # Windows, и macOS. Сборку под Intel ждать не нужно — она отдельным
+    # workflow (build-macos-intel.yml) и релиз не блокирует.
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach files to release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            Goals-macos-universal-*.zip
-            Goals-macos-universal-*.dmg
+          files: artifacts/*
           generate_release_notes: true
