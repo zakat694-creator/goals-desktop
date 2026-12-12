@@ -46,10 +46,15 @@ jobs:
           path: Goals-windows-x64-*.zip
 
   macos:
-    # Две сборки сразу: Apple Silicon и Intel. У каждой свой пул раннеров,
-    # поэтому шанс поймать свободный мак вдвое выше, а заодно сразу
-    # закрываются обе архитектуры. setup-python ставит одноархитектурный
-    # Python (darwin-arm64 / darwin-x64) — universal2 в GitHub не бывает.
+    # Пул macOS-раннеров у GitHub постоянно исчерпан: job снимают через
+    # 15 минут ожидания. Бьём по трём ЖИВЫМ меткам сразу (у каждой свой
+    # пул) — шанс поймать свободный мак заметно выше.
+    # Важно: метки задаёт GitHub, и набор меняется. Сейчас актуальны
+    # macos-latest (macOS 26, arm64), macos-15 (macOS 15, arm64) и
+    # macos-15-intel (macOS 15, x64). macos-13/macos-14 удалены — job
+    # с такой меткой не найдёт раннер никогда.
+    # setup-python ставит одноархитектурный Python (darwin-arm64/darwin-x64),
+    # universal2 в GitHub не бывает, поэтому Intel — отдельной ногой.
     name: macOS ${{ matrix.name }}
     runs-on: ${{ matrix.label }}
     continue-on-error: true
@@ -59,6 +64,8 @@ jobs:
         include:
           - name: arm64
             label: macos-latest
+          - name: arm64-m15
+            label: macos-15
           - name: x64
             label: macos-15-intel
     steps:
