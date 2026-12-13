@@ -1,0 +1,41 @@
+name: Attach macOS to release
+# Ручной помощник: забирает macOS-артефакт из ЛЮБОГО прошлого прогона
+# и прикладывает его к нужному релизу.
+#
+# Нужен потому, что macOS-сборка может поймать раннер не в том прогоне,
+# где был создан релиз. Тогда файлы просто переносятся сюда.
+#
+# Запуск: Actions → Attach macOS to release → Run workflow.
+# В поле run_id вписать номер прогона, где macOS собрался
+# (он есть в адресе страницы прогона: .../actions/runs/<run_id>).
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Run ID прогона, где собрался macOS-артефакт'
+        required: true
+      tag:
+        description: 'Тег релиза, к которому прикладываем файлы'
+        required: true
+        default: 'v1.0.1'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  attach:
+    name: Attach macOS files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts from that run
+        uses: actions/download-artifact@v8
+        with:
+          pattern: Goals-macos-*
+          path: artifacts-mac
+          merge-multiple: true
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Attach files to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: artifacts-mac/*
