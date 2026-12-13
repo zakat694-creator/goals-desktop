@@ -48,8 +48,8 @@
 ## Установка на macOS
 
 1. Скачай из [Releases](https://github.com/Zakat694-creator/goals-desktop/releases/latest)
-   файл `Goals-macos-arm64-*.dmg` (Apple Silicon) или `Goals-macos-x86_64-*.dmg`
-   (Intel).
+   файл `Goals-macos-arm64-*.dmg` — это сборка под Apple Silicon (M1 и новее).
+   Если у тебя старый Intel Mac, бери `Goals-macos-x64-*.dmg`.
 2. Открой `.dmg` и перетащи приложение в «Программы».
 3. Запусти «Цели и задачи» из папки «Программы».
 
@@ -109,6 +109,7 @@ macOS:
 ```bash
 pip install -r requirements-dev.txt
 pyinstaller --noconfirm --clean build.spec
+# или одной командой со скриптом: ./build-macos.sh
 ```
 
 Соберётся бандл `dist/Goals.app`. `build.spec` сам определяет систему: на
@@ -148,7 +149,7 @@ Windows получится переносимая папка, на macOS — о�
 | `fonts/` | шрифт Inter (SIL OFL) — подключается при запуске |
 | `selftest.py` | проверка хранилища без интерфейса: `python selftest.py` |
 | `build.spec` | сборка PyInstaller (Windows и macOS) |
-| `run.bat` / `run.sh` | запуск двойным кликом |
+| `run.bat` / `run.sh` | запуск: `run.bat` двойным кликом, `run.sh` — командой `bash run.sh` в Терминале |
 | `data.json` | твои цели и задачи (создаётся сам, в репозитории его нет) |
 
 ## Лицензия
